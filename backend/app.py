@@ -3,6 +3,7 @@ import logging
 import sys
 import os
 import re
+import shutil
 from datetime import datetime
 from typing import Optional
 
@@ -16,7 +17,7 @@ from flask_jwt_extended import (
 from flask_jwt_extended.exceptions import JWTDecodeError, NoAuthorizationError
 from flask_socketio import SocketIO, emit, join_room, leave_room, disconnect
 from celery.result import AsyncResult
-from sqlalchemy import desc, asc, text as sql_text
+from sqlalchemy import desc, asc, text as sql_text, func, case, and_, or_
 from werkzeug.exceptions import HTTPException
 
 from database import db as _db
@@ -307,31 +308,84 @@ def search_novels_api():
         # 获取所有搜索结果的ID
         search_ids = [res.get("book_id") for res in search_results if res.get("book_id")]
         
-        # 从数据库查询已存在的小说封面
+        # 从数据库查询已存在的小说信息（封面、章节数、就绪状态）
         existing_novels = {}
         if search_ids:
-            novels_in_db = Novel.query.filter(Novel.id.in_(search_ids)).all()
+            # 创建子查询统计章节数
+            chapter_count_subq = (
+                _db.session.query(
+                    Chapter.novel_id,
+                    func.count(Chapter.id).label('chapters_in_db')  # pylint: disable=not-callable
+                )
+                .filter(Chapter.novel_id.in_(search_ids))
+                .group_by(Chapter.novel_id)
+                .subquery()
+            )
+            
+            # 计算 is_ready 状态
+            # 就绪条件：已下载章节数 > 100 或 已下载章节数 > 总章节数 / 3
+            is_ready_expr = case(
+                (chapter_count_subq.c.chapters_in_db > 100, True),
+                (
+                    and_(
+                        Novel.total_chapters.isnot(None),
+                        Novel.total_chapters > 0,
+                        chapter_count_subq.c.chapters_in_db > Novel.total_chapters / 3
+                    ),
+                    True
+                ),
+                else_=False
+            )
+            
+            # 查询小说及其章节数和就绪状态
+            novels_query = (
+                _db.session.query(
+                    Novel,
+                    func.coalesce(chapter_count_subq.c.chapters_in_db, 0).label('chapters_in_db'),
+                    is_ready_expr.label('is_ready')
+                )
+                .filter(Novel.id.in_(search_ids))
+                .outerjoin(chapter_count_subq, Novel.id == chapter_count_subq.c.novel_id)
+                .all()
+            )
+            
             existing_novels = {
-                str(novel.id): novel.cover_image_url 
-                for novel in novels_in_db 
-                if novel.cover_image_url
+                str(item[0].id): {
+                    'cover_image_url': item[0].cover_image_url,
+                    'chapters_in_db': int(item[1]),
+                    'is_ready': bool(item[2]),
+                    'total_chapters': item[0].total_chapters
+                }
+                for item in novels_query
             }
-            logger.debug(f"Found {len(existing_novels)} novels with local covers")
+            logger.debug(f"Found {len(existing_novels)} novels in database")
 
         # 预下载封面图片
         if preload_covers:
             downloaded_count = 0
             for res in search_results:
                 book_id = res.get("book_id")
-                if not book_id or str(book_id) in existing_novels:
-                    continue  # 已有本地封面，跳过
+                book_id_str = str(book_id) if book_id else None
+                
+                # 跳过已有本地封面的小说
+                if not book_id or (book_id_str in existing_novels and existing_novels[book_id_str].get('cover_image_url')):
+                    continue
                 
                 thumb_url = res.get("thumb_url")
                 if thumb_url:
                     title = res.get("title") or f"Novel {book_id}"
                     local_cover = _download_cover_from_url(thumb_url, str(book_id), title)
                     if local_cover:
-                        existing_novels[str(book_id)] = local_cover
+                        # 更新或创建记录
+                        if book_id_str in existing_novels:
+                            existing_novels[book_id_str]['cover_image_url'] = local_cover
+                        else:
+                            existing_novels[book_id_str] = {
+                                'cover_image_url': local_cover,
+                                'chapters_in_db': 0,
+                                'is_ready': False,
+                                'total_chapters': None
+                            }
                         downloaded_count += 1
                         
                         # 更新数据库（如果小说已存在）
@@ -347,22 +401,30 @@ def search_novels_api():
             if downloaded_count > 0:
                 logger.info(f"Pre-downloaded {downloaded_count} covers for search results")
 
-        formatted_results = [
-            {
-                "id": str(res.get("book_id"))
-                if res.get("book_id") is not None
-                else None,
+        formatted_results = []
+        for res in search_results:
+            book_id = res.get("book_id")
+            if book_id is None:
+                continue
+            
+            book_id_str = str(book_id)
+            novel_info = existing_novels.get(book_id_str, {})
+            
+            result = {
+                "id": book_id_str,
                 "title": res.get("title"),
                 "author": res.get("author"),
                 # 优先使用本地封面，如果不存在则使用番茄API返回的URL
-                "cover": existing_novels.get(str(res.get("book_id"))) or res.get("thumb_url"),
+                "cover": novel_info.get('cover_image_url') or res.get("thumb_url"),
                 "description": res.get("abstract"),  # 小说简介
                 "category": res.get("category"),  # 分类
-                "score": res.get("score"),  # 评分
+                # 始终返回就绪状态字段，不在数据库中的小说默认为 False/0/None
+                "chapters_in_db": novel_info.get('chapters_in_db', 0),
+                "is_ready": novel_info.get('is_ready', False),
+                "total_chapters": novel_info.get('total_chapters'),
             }
-            for res in search_results
-            if res.get("book_id") is not None  # Ensure ID exists and is string
-        ]
+            
+            formatted_results.append(result)
         return jsonify({"results": formatted_results}), 200
     except Exception as e:
         logger.error(f"Error during novel search for '{query}': {e}", exc_info=True)
@@ -494,7 +556,7 @@ def list_novels():
     - search: Search by title (partial match, case-insensitive)
     - tags: Filter by tags (comma-separated, e.g., "玄幻,都市")
     - status: Filter by status (e.g., "连载中", "已完结")
-    - sort: Sort field (last_crawled_at, created_at, total_chapters, title)
+    - sort: Sort field (last_crawled_at, created_at, total_chapters, title, is_ready)
     - order: Sort order (asc, desc) - default: desc
     """
     logger = current_app.logger
@@ -519,8 +581,40 @@ def list_novels():
     )
     
     try:
-        # Start building query
-        query = Novel.query
+        # Create subquery to count chapters for each novel
+        chapter_count_subq = (
+            _db.session.query(
+                Chapter.novel_id,
+                func.count(Chapter.id).label('chapters_in_db')  # pylint: disable=not-callable
+            )
+            .group_by(Chapter.novel_id)
+            .subquery()
+        )
+        
+        # Calculate is_ready status:
+        # 就绪条件：已下载章节数 > 100 或 已下载章节数 > 总章节数 / 3
+        is_ready_expr = case(
+            (chapter_count_subq.c.chapters_in_db > 100, True),
+            (
+                and_(
+                    Novel.total_chapters.isnot(None),
+                    Novel.total_chapters > 0,
+                    chapter_count_subq.c.chapters_in_db > Novel.total_chapters / 3
+                ),
+                True
+            ),
+            else_=False
+        ).label('is_ready')
+        
+        # Build main query with Novel, chapters_in_db, and is_ready
+        query = (
+            _db.session.query(
+                Novel,
+                func.coalesce(chapter_count_subq.c.chapters_in_db, 0).label('chapters_in_db'),
+                is_ready_expr
+            )
+            .outerjoin(chapter_count_subq, Novel.id == chapter_count_subq.c.novel_id)
+        )
         
         # Apply title search filter
         if search_query:
@@ -532,7 +626,6 @@ def list_novels():
             if tags_list:
                 # Match novels that contain ANY of the specified tags
                 tag_filters = [Novel.tags.ilike(f"%{tag}%") for tag in tags_list]
-                from sqlalchemy import or_
                 query = query.filter(or_(*tag_filters))
         
         # Apply status filter
@@ -545,6 +638,7 @@ def list_novels():
             "created_at": Novel.created_at,
             "total_chapters": Novel.total_chapters,
             "title": Novel.title,
+            "is_ready": is_ready_expr,
         }
         
         if sort_field in valid_sort_fields:
@@ -579,22 +673,25 @@ def list_novels():
         # Execute pagination
         pagination = query.paginate(page=page, per_page=per_page, error_out=False)
         
+        # Build response data with is_ready and chapters_in_db fields
         novels_data = [
             {
-                "id": str(n.id),
-                "title": n.title,
-                "author": n.author,
-                "status": n.status,
-                "tags": n.tags,
-                "total_chapters": n.total_chapters,
-                "last_crawled_at": n.last_crawled_at.isoformat()
-                if n.last_crawled_at
+                "id": str(item[0].id),
+                "title": item[0].title,
+                "author": item[0].author,
+                "status": item[0].status,
+                "tags": item[0].tags,
+                "total_chapters": item[0].total_chapters,
+                "chapters_in_db": int(item[1]),
+                "is_ready": bool(item[2]),
+                "last_crawled_at": item[0].last_crawled_at.isoformat()
+                if item[0].last_crawled_at
                 else None,
-                "created_at": n.created_at.isoformat() if n.created_at else None,
-                "cover_image_url": n.cover_image_url,
-                "description": n.description,  # Include description in list
+                "created_at": item[0].created_at.isoformat() if item[0].created_at else None,
+                "cover_image_url": item[0].cover_image_url,
+                "description": item[0].description,
             }
-            for n in pagination.items
+            for item in pagination.items
         ]
         
         return jsonify(
@@ -625,6 +722,15 @@ def get_novel_details(novel_id):
     try:
         novel = Novel.query.get_or_404(novel_id)
         chapter_count = Chapter.query.filter_by(novel_id=novel.id).count()
+        
+        # Calculate is_ready status
+        # 就绪条件：已下载章节数 > 100 或 已下载章节数 > 总章节数 / 3
+        is_ready = False
+        if chapter_count > 100:
+            is_ready = True
+        elif novel.total_chapters and novel.total_chapters > 0 and chapter_count > novel.total_chapters / 3:
+            is_ready = True
+        
         return jsonify(
             {
                 "id": str(novel.id),
@@ -633,8 +739,9 @@ def get_novel_details(novel_id):
                 "description": novel.description,
                 "status": novel.status,
                 "tags": novel.tags,
-                "total_chapters_source": novel.total_chapters,
+                "total_chapters": novel.total_chapters,
                 "chapters_in_db": chapter_count,
+                "is_ready": is_ready,
                 "last_crawled_at": novel.last_crawled_at.isoformat()
                 if novel.last_crawled_at
                 else None,
@@ -651,6 +758,69 @@ def get_novel_details(novel_id):
     except Exception as e:
         logger.error(f"Error fetching novel details {novel_id}: {e}", exc_info=True)
         return jsonify(error="Database error fetching novel details"), 500
+
+
+@app.route("/api/novels/<int:novel_id>/ready", methods=["GET"])
+def check_novel_ready(novel_id):
+    """
+    Check if a novel is ready for reading.
+    
+    A novel is considered ready if:
+    - Total chapters > 100, OR
+    - Downloaded chapters > total_chapters / 3
+    
+    Returns:
+        {
+            "novel_id": "123456",
+            "is_ready": true,
+            "chapters_in_db": 150,
+            "total_chapters": 200,
+            "ready_reason": "Has more than 100 chapters"
+        }
+    """
+    logger = current_app.logger
+    logger.info(f"Checking ready status for novel ID: {novel_id}")
+    
+    try:
+        novel = Novel.query.get_or_404(novel_id)
+        chapter_count = Chapter.query.filter_by(novel_id=novel.id).count()
+        
+        # Calculate is_ready status and reason
+        # 就绪条件：已下载章节数 > 100 或 已下载章节数 > 总章节数 / 3
+        is_ready = False
+        ready_reason = "Not ready"
+        
+        if chapter_count == 0:
+            ready_reason = "No chapters downloaded yet"
+        elif chapter_count > 100:
+            is_ready = True
+            ready_reason = f"Downloaded more than 100 chapters ({chapter_count} chapters)"
+        elif novel.total_chapters and novel.total_chapters > 0 and chapter_count > novel.total_chapters / 3:
+            is_ready = True
+            ready_reason = f"Downloaded {chapter_count} of {novel.total_chapters} chapters (>{novel.total_chapters/3:.0f} required)"
+        else:
+            if novel.total_chapters:
+                ready_reason = f"Only {chapter_count} of {novel.total_chapters} chapters downloaded (need >100 or >{novel.total_chapters/3:.0f})"
+            else:
+                ready_reason = f"Only {chapter_count} chapters downloaded (need >100 chapters)"
+        
+        return jsonify(
+            {
+                "novel_id": str(novel.id),
+                "title": novel.title,
+                "is_ready": is_ready,
+                "chapters_in_db": chapter_count,
+                "total_chapters": novel.total_chapters,
+                "ready_reason": ready_reason,
+            }
+        )
+    except HTTPException as e:
+        if e.code == 404:
+            return jsonify(error=f"Novel with ID {novel_id} not found"), 404
+        raise e
+    except Exception as e:
+        logger.error(f"Error checking ready status for novel {novel_id}: {e}", exc_info=True)
+        return jsonify(error="Database error checking novel ready status"), 500
 
 
 @app.route("/api/novels/<int:novel_id>/chapters", methods=["GET"])
@@ -836,6 +1006,8 @@ def delete_task(db_task_id):
             return jsonify(error="Task not found"), 404
         
         user_id = task.user_id  # Get the real user_id for WebSocket notifications
+        novel_id = task.novel_id
+        novel = task.novel
 
         celery_id_to_forget = task.celery_task_id
         _db.session.delete(task)
@@ -849,6 +1021,21 @@ def delete_task(db_task_id):
                 logger.warning(
                     f"Could not forget Celery result {celery_id_to_forget}: {forget_err}"
                 )
+
+        # Clean up chapter status files
+        if novel and novel.title:
+            try:
+                status_folder_base = current_app.config.get("NOVEL_STATUS_PATH")
+                if status_folder_base:
+                    safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", novel.title)
+                    safe_book_id = re.sub(r"[^a-zA-Z0-9_]", "_", str(novel_id))
+                    status_folder = os.path.join(status_folder_base, f"{safe_book_id}_{safe_book_name}")
+                    
+                    if os.path.exists(status_folder):
+                        shutil.rmtree(status_folder)
+                        logger.info(f"Deleted status folder for Novel {novel_id}: {status_folder}")
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to clean up status folder for Novel {novel_id}: {cleanup_err}")
 
         emit_task_update(user_id, {"id": db_task_id, "deleted": True})
         return jsonify(message="Task deleted successfully.")
@@ -879,9 +1066,25 @@ def redownload_task(db_task_id):
             ), 409
 
         novel_id_to_redownload = task.novel_id
+        novel = task.novel
         logger.info(
             f"Re-downloading Novel {novel_id_to_redownload} for User {user_id} (Task {db_task_id})"
         )
+
+        # Clean up chapter status files to allow fresh download
+        if novel and novel.title:
+            try:
+                status_folder_base = current_app.config.get("NOVEL_STATUS_PATH")
+                if status_folder_base:
+                    safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", novel.title)
+                    safe_book_id = re.sub(r"[^a-zA-Z0-9_]", "_", str(novel_id_to_redownload))
+                    status_folder = os.path.join(status_folder_base, f"{safe_book_id}_{safe_book_name}")
+                    
+                    if os.path.exists(status_folder):
+                        shutil.rmtree(status_folder)
+                        logger.info(f"Cleared status folder for re-download of Novel {novel_id_to_redownload}: {status_folder}")
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to clean up status folder for Novel {novel_id_to_redownload}: {cleanup_err}")
 
         task.status = TaskStatus.PENDING
         task.progress = 0

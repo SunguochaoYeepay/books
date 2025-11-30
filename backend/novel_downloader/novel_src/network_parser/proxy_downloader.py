@@ -5,8 +5,12 @@
 import time
 import random
 import requests
+import urllib3
 from typing import Dict, Tuple, List
 from ..base_system.context import GlobalContext
+
+# 禁用SSL警告
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # 代理服务器地址（来自妍希书源）
 PROXY_BASE_URL = "https://fanqie.hnxianxin.cn"
@@ -58,7 +62,8 @@ class ProxyChapterDownloader:
                     ),
                     headers={
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                    }
+                    },
+                    verify=False  # 禁用SSL验证，因为第三方代理可能有证书问题
                 )
                 
                 response.raise_for_status()

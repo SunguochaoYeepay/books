@@ -50,10 +50,14 @@ class NetworkClient:
         )
         headers = {
             "User-Agent": ua.random,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            # 对第三方JSON接口更友好
+            "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Cache-Control": "max-age=0",
+            "Cache-Control": "no-cache",
             "Connection": "keep-alive",
+            # 一些第三方/防火墙会校验来源
+            "Referer": "https://fanqienovel.com/",
+            "Origin": "https://fanqienovel.com",
             "Upgrade-Insecure-Requests": "1",
         }
         self.logger.debug(f"Header: {headers}")
@@ -108,54 +112,22 @@ class NetworkClient:
 
     def get_book_info(
         self, book_id: str
-    ) -> Optional[tuple]:  # Changed return type hint for clarity
+    ) -> Optional[tuple]:  # (book_name, author, description, tags, chapter_count)
         """
-        Fetches detailed information for a specific book ID.
-
-        Args:
-            book_id: The unique ID of the book.
-
-        Returns:
-            A tuple containing (book_name, author, description, tags, chapter_count)
-            or None if the book is not found or an error occurs.
+        根据 FQ 安卓源码，书籍信息来自官网页面解析（或官方 API），不使用第三方站点。
         """
-        book_info_url = f"https://fanqienovel.com/page/{book_id}"
-        self.logger.info(f"Fetching book info for ID: {book_id} from {book_info_url}")
-
-        # 发送请求
+        self.logger.info(f"Fetching book info (official page parse) for ID: {book_id}")
         try:
-            response = requests.get(
-                book_info_url,
-                headers=self.get_headers(),
-                timeout=self.config.request_timeout,  # Use timeout from config
-            )
-            if response.status_code == 404:
-                self.logger.error(
-                    f"Book info request failed: Novel ID {book_id} not found (404)."
-                )  #
-                return None
-            response.raise_for_status()  # Raise HTTPError for bad responses (4xx or 5xx)
-
-            self.logger.debug(f"Successfully fetched book info page for ID: {book_id}")
-            # Use the ContentParser to extract info
-            parsed_info = ContentParser.parse_book_info(response.text, book_id)  #
-            if parsed_info:
-                self.logger.info(f"Successfully parsed book info for ID: {book_id}")
-                return parsed_info
-            else:
-                # This case might happen if parsing fails even with a 200 response
-                self.logger.error(
-                    f"Failed to parse book info from page content for ID: {book_id}. Content length: {len(response.text)}"
-                )
-                return None
-
+            page_url = f"https://fanqienovel.com/page/{book_id}"
+            resp = requests.get(page_url, headers=self.get_headers(), timeout=self.config.request_timeout)
+            resp.raise_for_status()
+            return ContentParser.parse_book_info(resp.text, book_id)
         except requests.exceptions.RequestException as e:
             self.logger.error(
                 f"Network error fetching book info for ID {book_id}: {e}", exc_info=True
             )
             return None
         except Exception as e:
-            # Catch potential errors during parsing within ContentParser.parse_book_info if not handled there
             self.logger.error(
                 f"Unexpected error getting book info for ID {book_id}: {e}",
                 exc_info=True,
@@ -163,50 +135,26 @@ class NetworkClient:
             return None
 
     def fetch_chapter_list(self, book_id: str) -> Optional[List[Dict]]:
-        """从API获取章节列表"""
-        api_url = (
-            f"https://fanqienovel.com/api/reader/directory/detail?bookId={book_id}"
-        )
+        """按 FQ 安卓源码：章节目录来自官网目录接口，不使用第三方站点。"""
+        api_url = f"https://fanqienovel.com/api/reader/directory/detail?bookId={book_id}"
         try:
-            self.logger.debug(f"开始获取章节列表，URL: {api_url}")
-            response = requests.get(
-                api_url, headers=self.get_headers(), timeout=self.config.request_timeout
-            )
-            self.logger.debug(
-                f"章节列表响应状态: {response.status_code} 长度: {len(response.text)}字节"
-            )
-
+            self.logger.debug(f"开始获取章节列表（官方接口），URL: {api_url}")
+            response = requests.get(api_url, headers=self.get_headers(), timeout=self.config.request_timeout)
             response.raise_for_status()
-            # Check if response content type is JSON before parsing
             if "application/json" in response.headers.get("Content-Type", ""):
-                return self._parse_chapter_data(response.json())  #
-            else:
-                self.logger.error(
-                    f"Unexpected content type for chapter list API: {response.headers.get('Content-Type')}. Expected JSON."
-                )
-                self.logger.debug(
-                    f"Non-JSON response content preview: {response.text[:200]}..."
-                )
-                return None
-
+                return self._parse_chapter_data(response.json())
+            self.logger.error(
+                f"Unexpected content type for chapter list API: {response.headers.get('Content-Type')}"
+            )
+            return None
         except requests.exceptions.RequestException as e:
             self.logger.error(
                 f"Network error fetching chapter list for book ID {book_id}: {e}",
                 exc_info=True,
             )
             return None
-        except json.JSONDecodeError as e:
-            self.logger.error(
-                f"JSON decoding error fetching chapter list for book ID {book_id}: {e}",
-                exc_info=True,
-            )
-            if "response" in locals():
-                self.logger.debug(f"Invalid JSON content: {response.text[:200]}...")
-            return None
         except Exception as e:
             self.logger.error(f"获取章节列表失败: {str(e)}", exc_info=True)
-            if "response" in locals() and hasattr(response, "text"):
-                self.logger.debug(f"错误响应内容: {response.text[:200]}...")
             return None
 
     def _parse_chapter_data(

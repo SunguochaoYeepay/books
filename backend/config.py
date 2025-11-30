@@ -76,15 +76,31 @@ class Settings:
         os.getenv("NOVEL_MAX_WAIT_TIME", 1500)
     )  # Adjusted defaults
     NOVEL_MIN_CONNECT_TIMEOUT = float(os.getenv("NOVEL_MIN_CONNECT_TIMEOUT", 3.1))
-    NOVEL_NOVEL_FORMAT = os.getenv("NOVEL_FORMAT", "epub").lower()
+    NOVEL_NOVEL_FORMAT = os.getenv("NOVEL_FORMAT", "txt").lower()
     NOVEL_BULK_FILES = os.getenv("NOVEL_BULK_FILES", "False").lower() == "true"
     NOVEL_AUTO_CLEAR_DUMP = os.getenv("NOVEL_AUTO_CLEAR", "True").lower() == "true"
     # Proxy API Mode (推荐使用)
     NOVEL_USE_PROXY_API = (
-        os.getenv("NOVEL_USE_PROXY_API", "True").lower() == "true"
+        os.getenv("NOVEL_USE_PROXY_API", "False").lower() == "true"
     )
+
+    # Third-party API (cenguigui) 开关，默认开启
+    NOVEL_USE_THIRDPARTY_API = (
+        os.getenv("NOVEL_USE_THIRDPARTY_API", "True").lower() == "true"
+    )
+
+    # Custom Content API（通过配置启用，而非默认第一通道）
+    NOVEL_USE_CUSTOM_CONTENT_API = (
+        os.getenv("NOVEL_USE_CUSTOM_CONTENT_API", "True").lower() == "true"
+    )
+    NOVEL_CUSTOM_CONTENT_API_BASE = os.getenv(
+        "NOVEL_CUSTOM_CONTENT_API_BASE",
+        "http://117.24.4.119:11451/fqy/api_v2.php",
+    )
+    # 从 .env 读取密钥变量（Docker Compose 会自动注入 .env）
+    NOVEL_CUSTOM_CONTENT_API_KEY = os.getenv("FQ_API_KEY", "")
     
-    # Official API (已失效)
+    # Official API (保留开关但默认关闭)
     NOVEL_USE_OFFICIAL_API = (
         os.getenv("NOVEL_USE_OFFICIAL_API", "False").lower() == "true"
     )
@@ -92,7 +108,7 @@ class Settings:
     NOVEL_IID_SPAWN_TIME = os.getenv("NOVEL_IID_SPAWN_TIME", "")
 
     # API Endpoints (allow comma-separated list from env)
-    NOVEL_API_ENDPOINTS_STR = os.getenv("NOVEL_API_ENDPOINTS", "")
+    NOVEL_API_ENDPOINTS_STR = os.getenv("NOVEL_API_ENDPOINTS", "https://api.cenguigui.cn/api/tomato")
     NOVEL_API_ENDPOINTS = [
         url.strip() for url in NOVEL_API_ENDPOINTS_STR.split(",") if url.strip()
     ]
@@ -136,6 +152,10 @@ def get_downloader_config():
         "bulk_files": settings.NOVEL_BULK_FILES,
         "auto_clear_dump": settings.NOVEL_AUTO_CLEAR_DUMP,
         "use_proxy_api": settings.NOVEL_USE_PROXY_API,  # 代理模式
+        "use_thirdparty_api": settings.NOVEL_USE_THIRDPARTY_API,  # 第三方番茄API（cenguigui）
+        "use_custom_content_api": settings.NOVEL_USE_CUSTOM_CONTENT_API,
+        "custom_content_api_base": settings.NOVEL_CUSTOM_CONTENT_API_BASE,
+        "custom_content_api_key": settings.NOVEL_CUSTOM_CONTENT_API_KEY,
         "use_official_api": settings.NOVEL_USE_OFFICIAL_API,
         "api_endpoints": settings.NOVEL_API_ENDPOINTS,
         "iid": settings.NOVEL_IID,  # Pass these through

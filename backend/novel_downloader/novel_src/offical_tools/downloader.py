@@ -27,6 +27,15 @@ _IID_EXPIRE_SEC = 12 * 60 * 60  # 12 小时
 def _ensure_fresh_iid() -> None:
     cfg = GlobalContext.get_config()
     log = GlobalContext.get_logger()
+    
+    # 如果使用代理模式或不使用官方API，跳过IID刷新
+    use_proxy_api = getattr(cfg, "use_proxy_api", False)
+    use_official_api = getattr(cfg, "use_official_api", False)
+    
+    if use_proxy_api or not use_official_api:
+        log.debug("代理模式已启用或官方API已禁用，跳过IID刷新")
+        return
+    
     now_ms = int(time.time() * 1000)
     spawn_ms = int(getattr(cfg, "iid_spawn_time", "0") or "0")
     if not getattr(cfg, "iid", None) or (now_ms - spawn_ms) // 1000 >= _IID_EXPIRE_SEC:
@@ -195,9 +204,24 @@ class FqReq:
 
 
 def search_api(book_name: str) -> dict:
-    _ensure_fresh_iid()
+    cfg = GlobalContext.get_config()
+    log = GlobalContext.get_logger()
+    
+    # 搜索API不需要动态IID，使用固定cookie即可
+    # 代理模式下也可以使用此搜索功能
+    use_proxy_api = getattr(cfg, "use_proxy_api", False)
+    use_official_api = getattr(cfg, "use_official_api", False)
+    
+    if use_proxy_api or not use_official_api:
+        log.info("代理模式下使用公开搜索API（不需要IID）")
+    else:
+        # 只有在官方API模式下才刷新IID
+        _ensure_fresh_iid()
+    
+    # 使用固定的install_id进行搜索，不需要动态IID
     headers = {
         "cookie": "install_id=1229734607899353;",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
     api = "https://api-lf.fanqiesdk.com/api/novel/channel/homepage/search/search/v1/"
     params = {
@@ -206,7 +230,7 @@ def search_api(book_name: str) -> dict:
         "q": book_name,
     }
 
-    response = requests.get(api, params=params, headers=headers, verify=False)
+    response = requests.get(api, params=params, headers=headers, verify=False, timeout=10)
 
     response.raise_for_status()
 
@@ -214,8 +238,18 @@ def search_api(book_name: str) -> dict:
 
 
 def download_chapter_official(chapter_id: str) -> Dict:
-    _ensure_fresh_iid()
     cfg = GlobalContext.get_config()
+    log = GlobalContext.get_logger()
+    
+    # 如果使用代理模式，不应调用此函数
+    use_proxy_api = getattr(cfg, "use_proxy_api", False)
+    use_official_api = getattr(cfg, "use_official_api", False)
+    
+    if use_proxy_api or not use_official_api:
+        log.error("代理模式下不支持使用官方章节下载API")
+        raise RuntimeError("代理模式下不支持使用官方章节下载API，请使用代理API下载")
+    
+    _ensure_fresh_iid()
     var = FqVariable(
         install_id=cfg.iid,
         server_device_id=str(int(cfg.iid) - 4096),
@@ -234,6 +268,14 @@ def spawn_iid() -> None:
     """自动生成 install_id 并验证能否正常取正文"""
     cfg = GlobalContext.get_config()
     log = GlobalContext.get_logger()
+    
+    # 如果使用代理模式，不应调用此函数
+    use_proxy_api = getattr(cfg, "use_proxy_api", False)
+    use_official_api = getattr(cfg, "use_official_api", False)
+    
+    if use_proxy_api or not use_official_api:
+        log.info("代理模式已启用或官方API已禁用，无需生成IID")
+        return
 
     _ensure_fresh_iid()  # ← 自动确保有可用 iid
     log.info("当前 iid=%s", cfg.iid)

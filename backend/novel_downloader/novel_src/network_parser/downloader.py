@@ -102,7 +102,9 @@ class ChapterDownloader:
             Callable[[int, int], None]
         ] = None,  # Accept callback
     ) -> Dict[str, int]:
-        if self.config.use_official_api and not self.config.iid:
+        # 只有在使用官方API且不使用代理API的情况下才检查IID
+        use_proxy_api = hasattr(self.config, 'use_proxy_api') and self.config.use_proxy_api
+        if self.config.use_official_api and not use_proxy_api and not self.config.iid:
             spawn_iid()
 
         orig_handlers = []
@@ -154,7 +156,7 @@ class ChapterDownloader:
 
             desc = f"Downloading '{book_name}' (Official Batch)"
         else:
-            # For single-chapter mode, ensure max_workers is at least 1
+            # 第三方API/自建API 单章模式
             # If api_endpoints is configured, limit by its length
             if self.config.api_endpoints:
                 max_workers = min(
@@ -162,12 +164,12 @@ class ChapterDownloader:
                 )
             else:
                 max_workers = min(self.config.max_workers, tasks_count)
-            max_workers = max(1, max_workers)  # Ensure at least 1 worker
+            max_workers = max(1, max_workers)
 
             def get_submit(exe):
                 return {exe.submit(self._download_single, ch): ch for ch in to_download}
 
-            desc = f"Downloading '{book_name}'"
+            desc = f"Downloading '{book_name}' (Third-party API)"
 
         with ThreadPoolExecutor(max_workers=max_workers) as exe:
             futures = get_submit(exe)
@@ -350,6 +352,39 @@ class ChapterDownloader:
                 )
                 return "Error: Cancelled", chapter_title
 
+            # 优先尝试自定义内容API（通过配置启用）
+            if getattr(self.config, 'use_custom_content_api', False) and getattr(self.config, 'custom_content_api_base', ''):
+                try:
+                    base_api = self.config.custom_content_api_base.rstrip('/')
+                    # 新接口接受 item_ids（可逗号分隔），此处单章
+                    url = f"{base_api}?api=content&item_ids={chapter_id}"
+                    headers = self.network.get_headers().copy()
+                    api_key = getattr(self.config, 'custom_content_api_key', '')
+                    if api_key:
+                        headers['X-API-Key'] = api_key
+                    dt = random.randint(self.config.min_wait_time, self.config.max_wait_time)
+                    time.sleep(dt / 1000.0)
+                    st_time = time.time()
+                    resp = requests.get(url, headers=headers, timeout=(self.config.min_connect_timeout, self.config.request_timeout))
+                    rt = time.time() - st_time
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get('success') and isinstance(data.get('data'), dict):
+                        content_raw = data['data'].get('content') or ''
+                        title_from_api = data['data'].get('title') or chapter_title
+                        if GlobalContext.get_config().novel_format == "epub":
+                            parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
+                            content = "\n".join(parts) or "<p>内容为空</p>"
+                        else:
+                            content = content_raw
+                        final_title = title_from_api or chapter_title
+                        return content, final_title
+                    else:
+                        self.logger.warning(f"[{req_id}] Custom content API unexpected payload for {chapter_title}")
+                except Exception as _e_custom:
+                    # 不打断主流程，继续尝试既有端点
+                    self.logger.warning(f"[{req_id}] Custom content API failed for {chapter_title}: {_e_custom}")
+
             ep = None
             api_check_count = 0
             max_api_checks = len(self.config.api_endpoints) * 2
@@ -376,8 +411,9 @@ class ChapterDownloader:
             stt = self.network._api_status.get(ep, {})  # Get status dict safely
 
             try:
+
                 base_url = ep.rstrip("/")
-                url = f"{base_url}/content?item_id={chapter_id}"
+                url = f"{base_url}/content.php?item_id={chapter_id}"
                 dt = random.randint(
                     self.config.min_wait_time, self.config.max_wait_time
                 )
@@ -402,40 +438,73 @@ class ChapterDownloader:
                 resp.raise_for_status()
                 data = resp.json()
 
-                # Expecting {chapter_id: {content, title}} structure from ContentParser
-                parsed_content = ContentParser.extract_api_content({chapter_id: data})
-                if chapter_id in parsed_content:
-                    content, title_from_api = parsed_content[chapter_id]
+                # 兼容新的 content.php 格式: { code:200, data:{ content, title? } }
+                code = int(data.get("code", -1)) if isinstance(data, dict) else -1
+                if code == 200 and isinstance(data.get("data"), dict):
+                    d = data["data"]
+                    content_raw = d.get("content") or ""
+                    title_from_api = d.get("title") or chapter_title
+                    # 根据保存格式做最小处理
+                    if GlobalContext.get_config().novel_format == "epub":
+                        # 将纯文本按行包裹为<p>
+                        parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
+                        content = "\n".join(parts) or "<p>内容为空</p>"
+                    else:
+                        content = content_raw
                     final_title = title_from_api or chapter_title
-                    if not content or content == "Error":
-                        self.logger.warning(
-                            f"[{req_id}] Parsed empty/error content for: {final_title}"
-                        )
-                        # Still release API, but return error
-                        self.api_manager.release_api(ep)
-                        return "Error: Empty/API Error", final_title
                 else:
-                    self.logger.error(
-                        f"[{req_id}] Failed to extract content for {chapter_id} from API."
-                    )
-                    # Still release API, but return error
-                    self.api_manager.release_api(ep)
-                    return "Error: Parsing Failed", chapter_title
+                    # 尝试旧格式解析（批量格式）
+                    parsed = ContentParser.extract_api_content(data if isinstance(data, dict) else {})
+                    if chapter_id in parsed:
+                        content, title_from_api = parsed[chapter_id]
+                        final_title = title_from_api or chapter_title
+                    else:
+                        # 第三方接口不可用/非预期，尝试代理接口兜底
+                        try:
+                            self.logger.warning(f"[{req_id}] Third-party content API parse failed, trying proxy for {chapter_id}")
+                            proxy_downloader = ProxyChapterDownloader()
+                            p_content, p_title = proxy_downloader.download_chapter(chapter_id, chapter_title)
+                            if isinstance(p_content, str) and "Error" not in p_content:
+                                self.api_manager.release_api(ep)
+                                return p_content, (p_title or chapter_title)
+                        except Exception:
+                            pass
+                        self.logger.error(f"[{req_id}] Unrecognized content API format for {chapter_id}: {str(data)[:120]}...")
+                        self.api_manager.release_api(ep)
+                        return "Error: Parsing Failed", chapter_title
 
                 if stt:  # Update status only if dict exists
                     stt["failure_count"] = 0
                     stt["last_success"] = time.time()
 
-                # self.logger.info(f"[{req_id}] Success: {final_title} ({rt:.2f}s)") # Reduced verbosity
                 self.api_manager.release_api(ep)
                 return content, final_title
 
             except requests.exceptions.Timeout:
+                # 超时也尝试一次代理兜底
+                try:
+                    self.logger.warning(f"[{req_id}] Timeout for {chapter_title}, trying proxy fallback before retry")
+                    proxy_downloader = ProxyChapterDownloader()
+                    p_content, p_title = proxy_downloader.download_chapter(chapter_id, chapter_title)
+                    if isinstance(p_content, str) and "Error" not in p_content:
+                        self.api_manager.release_api(ep)
+                        return p_content, (p_title or chapter_title)
+                except Exception:
+                    pass
                 self.logger.warning(
                     f"[{req_id}] Timeout for {chapter_title}, retry {retry + 1}/{self.config.max_retries}"
                 )
             except requests.exceptions.RequestException as e:
                 self.logger.error(f"[{req_id}] Network error for {chapter_title}: {e}")
+                # 网络错误时优先尝试代理兜底
+                try:
+                    proxy_downloader = ProxyChapterDownloader()
+                    p_content, p_title = proxy_downloader.download_chapter(chapter_id, chapter_title)
+                    if isinstance(p_content, str) and "Error" not in p_content:
+                        self.api_manager.release_api(ep)
+                        return p_content, (p_title or chapter_title)
+                except Exception:
+                    pass
                 if (
                     hasattr(e, "response")
                     and e.response is not None

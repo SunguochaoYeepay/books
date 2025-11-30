@@ -57,6 +57,15 @@ def fetch_chapter_for_epub(chapter_ids: str) -> Dict:
     """
     cfg = GlobalContext.get_config()
     logger = GlobalContext.get_logger()
+    
+    # 如果使用代理模式，不应调用此函数
+    use_proxy_api = getattr(cfg, "use_proxy_api", False)
+    use_official_api = getattr(cfg, "use_official_api", False)
+    
+    if use_proxy_api or not use_official_api:
+        logger.error("代理模式下不支持使用官方EPUB下载API")
+        raise RuntimeError("代理模式下不支持直接调用官方API，请使用代理API下载")
+    
     _ensure_fresh_iid()
     # chapter_ids 已经是 'id1,id2,...' 格式
     ids_str = chapter_ids
