@@ -66,7 +66,7 @@
             <el-button
               type="success"
               :icon="Download"
-              @click="downloadNovel"
+              @click="showDownloadOptions"
               :loading="isDownloading"
             >
               下载
@@ -159,7 +159,7 @@
         <el-form-item label="文件格式">
           <el-select v-model="downloadOptions.format" style="width: 100%">
             <el-option value="epub" label="EPUB文件" />
-            <el-option value="txt" label="文本文件 (TXT)" disabled />
+            <el-option value="txt" label="文本文件 (TXT)" />
             <el-option value="pdf" label="PDF文件" disabled />
           </el-select>
         </el-form-item>
@@ -212,7 +212,7 @@ const wordCloudDialogVisible = ref(false)
 const isDownloading = ref(false)
 const downloadOptions = ref({
   visible: false,
-  format: 'epub',
+  format: 'txt',
   includeImages: true,
 })
 
@@ -262,6 +262,10 @@ const refreshNovel = async () => {
   try {
     const response = await novelStore.addNovel(novelId.value)
     if (response) {
+      if (response.reused) {
+        ElMessage.info('该小说已有更新任务在进行中，可在「任务管理」查看进度')
+        return
+      }
       ElMessage.success('已添加到更新队列')
       if (response.task_id) ElMessage.info('后台正在更新小说，请稍后刷新页面查看结果')
     }
@@ -279,7 +283,10 @@ const downloadNovel = async () => {
   isDownloading.value = true
 
   try {
-    const response = await api.Novels.fetchNovelBlob(novelId.value)
+    const response = await api.Novels.fetchNovelFile(
+      novelId.value,
+      downloadOptions.value.format as 'epub' | 'txt',
+    )
 
     // 处理错误响应
     if ('error' in response) {
@@ -288,13 +295,13 @@ const downloadNovel = async () => {
     }
 
     // 创建下载链接
-    const blob = response as Blob
+    const { blob, filename } = response
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
 
     // 设置链接属性
     link.href = url
-    link.download = `${novelStore.currentNovel?.title || 'novel'}.epub`
+    link.download = filename || `${novelStore.currentNovel?.title || 'novel'}.${downloadOptions.value.format}`
     document.body.appendChild(link)
 
     // 触发下载
@@ -350,7 +357,9 @@ function getCoverUrl(id: string): string {
   return api.Novels.getCoverUrl(id)
 }
 
-function getStatusTag(status: string | null): '' | 'success' | 'warning' | 'info' | 'danger' {
+function getStatusTag(
+  status: string | null,
+): '' | 'success' | 'warning' | 'info' | 'danger' | 'primary' {
   if (!status) return ''
   if (status.includes('完结')) return 'success'
   if (status.includes('连载')) return 'primary'

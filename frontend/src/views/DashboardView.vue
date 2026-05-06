@@ -1176,7 +1176,7 @@ const initTagRelationChart = () => {
             left: 'center',
           },
           tooltip: {
-            formatter: (params) => {
+            formatter: (params: any) => {
               if (params.dataType === 'node') {
                 return `${params.data.name}: ${params.data.value} 本小说`
               } else {
@@ -1248,7 +1248,7 @@ const initWordCloudPanel = async () => {
         // 获取词云Blob URL
         const wordCloudUrl = await api.Stats.fetchWordCloudBlob(novel.id)
 
-        if (wordCloudUrl) {
+        if (typeof wordCloudUrl === 'string' && wordCloudUrl) {
           newWordClouds.push({
             novelId: novel.id,
             novelTitle: novel.title,
@@ -1371,7 +1371,9 @@ const getCoverUrl = (id: string): string => {
 }
 
 // 获取状态标签类型
-const getStatusTag = (status: string | null): '' | 'success' | 'warning' | 'info' | 'danger' => {
+const getStatusTag = (
+  status: string | null,
+): '' | 'success' | 'warning' | 'info' | 'danger' | 'primary' => {
   if (!status) return ''
 
   if (status.includes('完结')) return 'success'

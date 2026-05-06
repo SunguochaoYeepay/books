@@ -42,14 +42,20 @@ class NetworkClient:
         Returns:
             包含随机User-Agent的请求头字典
         """
-        ua = UserAgent(
-            browsers=["Chrome", "Edge"],  # 限定主流浏览器
-            os=["Windows"],  # 仅Windows系统
-            platforms=["desktop"],  # 仅桌面端
-            fallback="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",  # 备用UA
-        )
+        fallback = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+        ua_str = fallback
+        try:
+            ua = UserAgent(
+                browsers=["Chrome", "Edge"],
+                os=["Windows"],
+                platforms=["desktop"],
+                fallback=fallback,
+            )
+            ua_str = ua.random or fallback
+        except Exception:
+            ua_str = fallback
         headers = {
-            "User-Agent": ua.random,
+            "User-Agent": ua_str,
             # 对第三方JSON接口更友好
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -119,9 +125,14 @@ class NetworkClient:
         self.logger.info(f"Fetching book info (official page parse) for ID: {book_id}")
         try:
             page_url = f"https://fanqienovel.com/page/{book_id}"
-            resp = requests.get(page_url, headers=self.get_headers(), timeout=self.config.request_timeout)
+            headers = self.get_headers()
+            resp = requests.get(
+                page_url, headers=headers, timeout=self.config.request_timeout
+            )
             resp.raise_for_status()
-            return ContentParser.parse_book_info(resp.text, book_id)
+            return ContentParser.parse_book_info(
+                resp.text, book_id, headers=headers, page_url=page_url
+            )
         except requests.exceptions.RequestException as e:
             self.logger.error(
                 f"Network error fetching book info for ID {book_id}: {e}", exc_info=True

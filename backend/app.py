@@ -4,10 +4,14 @@ import sys
 import os
 import re
 import shutil
+import io
+import html as _html
+import mimetypes
+from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
-from flask import Flask, request, jsonify, send_file, current_app, abort
+from flask import Flask, request, jsonify, send_file, current_app, abort, Response
 from flask_jwt_extended import (
     JWTManager,
     jwt_required,
@@ -34,6 +38,84 @@ try:
 except ImportError as e:
     logging.getLogger("app.init").error(f"Failed novel_downloader import: {e}")
     DOWNLOADER_AVAILABLE = False
+
+
+def _html_to_text(content: str) -> str:
+    if not content:
+        return ""
+    if "<" not in content and ">" not in content:
+        return content
+    try:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(content, "html.parser")
+        paragraphs = [p for p in soup.find_all("p") if not p.find("p")]
+        if not paragraphs:
+            paragraphs = soup.find_all("p")
+        if paragraphs:
+            paras = []
+            for p in paragraphs:
+                text = p.get_text(separator="\n", strip=True)
+                if text:
+                    paras.append("　　" + text)
+            return "\n\n".join(paras)
+        return soup.get_text(separator="\n", strip=True)
+    except Exception:
+        text = _html.unescape(content)
+        text = re.sub(r"<\s*br\s*/?\s*>", "\n", text, flags=re.IGNORECASE)
+        text = re.sub(r"</\s*p\s*>", "\n\n", text, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", "", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def _svg_placeholder(text: str, width: int = 240, height: int = 320) -> Response:
+    safe_text = (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+  <rect width="100%" height="100%" fill="#f2f3f5"/>
+  <rect x="1" y="1" width="{width - 2}" height="{height - 2}" fill="none" stroke="#dcdfe6"/>
+  <text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#909399" font-size="14" font-family="Arial, sans-serif">{safe_text}</text>
+</svg>"""
+    return Response(svg, mimetype="image/svg+xml")
+
+
+def _image_ext_from_content_type(content_type: str, url: str | None = None) -> str:
+    ct = (content_type or "").lower()
+    if "image/webp" in ct:
+        return "webp"
+    if "image/png" in ct:
+        return "png"
+    if "image/jpeg" in ct or "image/jpg" in ct:
+        return "jpg"
+    if url:
+        m = re.search(r"\.(jpe?g|png|webp)(?:\\?|#|$)", url, flags=re.IGNORECASE)
+        if m:
+            return m.group(1).lower().replace("jpeg", "jpg")
+    return "jpg"
+
+
+def _find_cover_file(status_folder: Path, base_name: str) -> Optional[Path]:
+    for ext in ("jpg", "jpeg", "png", "webp"):
+        p = status_folder / f"{base_name}.{ext}"
+        if p.is_file():
+            return p
+    return None
+
+
+def _ensure_novel_category_column():
+    try:
+        row = _db.session.execute(
+            sql_text("SHOW COLUMNS FROM novel LIKE :col"), {"col": "category"}
+        ).fetchone()
+        if row:
+            return
+        _db.session.execute(
+            sql_text("ALTER TABLE novel ADD COLUMN category VARCHAR(128) NULL")
+        )
+        _db.session.commit()
+    except Exception:
+        _db.session.rollback()
+
 
 # --- Logging Setup ---
 log_level_str = os.getenv("FLASK_LOG_LEVEL", "INFO").upper()
@@ -71,6 +153,18 @@ try:
     with app.app_context():
         app.logger.info("Creating database tables if they don't exist...")
         _db.create_all()
+        _ensure_novel_category_column()
+        internal_user = User.query.get(1)
+        if not internal_user:
+            internal_username = os.getenv("INTERNAL_API_USERNAME", "internal")
+            username_taken = User.query.filter_by(username=internal_username).first()
+            if username_taken:
+                internal_username = f"{internal_username}_1"
+            internal_user = User(id=1, username=internal_username, password="")
+            internal_user.set_password(os.urandom(24).hex())
+            _db.session.add(internal_user)
+            _db.session.commit()
+            app.logger.info(f"Created internal API user id=1 username={internal_username}")
         app.logger.info("Database tables checked/created.")
 except Exception as e:
     app.logger.error(f"Error during _db.create_all(): {e}", exc_info=True)
@@ -246,7 +340,6 @@ def _download_cover_from_url(cover_url: str, novel_id: str, book_name: str) -> O
         
     try:
         import requests
-        from pathlib import Path
         
         logger = current_app.logger
         cfg = GlobalContext.get_config()
@@ -257,17 +350,25 @@ def _download_cover_from_url(cover_url: str, novel_id: str, book_name: str) -> O
         
         # 安全文件名
         safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", book_name)
-        cover_path = status_folder / f"{safe_book_name}.jpg"
-        
-        # 如果已存在，直接返回
-        if cover_path.exists():
+        existing = _find_cover_file(status_folder, safe_book_name)
+        if existing:
             return f"/api/novels/{novel_id}/cover"
         
         # 下载封面
-        response = requests.get(cover_url, timeout=10, verify=False)
+        response = requests.get(
+            cover_url,
+            timeout=10,
+            verify=False,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            },
+        )
         response.raise_for_status()
         
         # 保存封面
+        ext = _image_ext_from_content_type(response.headers.get("Content-Type"), cover_url)
+        cover_path = status_folder / f"{safe_book_name}.{ext}"
         cover_path.write_bytes(response.content)
         logger.info(f"Downloaded cover for novel {novel_id} from {cover_url}")
         
@@ -569,6 +670,9 @@ def list_novels():
     search_query = request.args.get("search", "").strip()
     tags_filter = request.args.get("tags", "").strip()
     status_filter = request.args.get("status", "").strip()
+    category_filter = request.args.get("category", "").strip()
+    updated_after_raw = request.args.get("updated_after", "").strip()
+    updated_before_raw = request.args.get("updated_before", "").strip()
     
     # Sort parameters
     sort_field = request.args.get("sort", "last_crawled_at").strip()
@@ -577,10 +681,29 @@ def list_novels():
     logger.info(
         f"Listing novels: page={page}, per_page={per_page}, "
         f"search='{search_query}', tags='{tags_filter}', status='{status_filter}', "
+        f"category='{category_filter}', updated_after='{updated_after_raw}', updated_before='{updated_before_raw}', "
         f"sort={sort_field}, order={sort_order}"
     )
     
     try:
+        def _parse_dt(value: str, *, end_of_day: bool = False):
+            if not value:
+                return None
+            v = value.strip()
+            try:
+                if "T" in v or " " in v:
+                    v = v.replace("Z", "+00:00")
+                    return datetime.fromisoformat(v)
+                d = datetime.strptime(v, "%Y-%m-%d").date()
+                if end_of_day:
+                    return datetime(d.year, d.month, d.day, 23, 59, 59)
+                return datetime(d.year, d.month, d.day, 0, 0, 0)
+            except Exception:
+                return None
+
+        updated_after = _parse_dt(updated_after_raw, end_of_day=False)
+        updated_before = _parse_dt(updated_before_raw, end_of_day=True)
+
         # Create subquery to count chapters for each novel
         chapter_count_subq = (
             _db.session.query(
@@ -631,6 +754,19 @@ def list_novels():
         # Apply status filter
         if status_filter:
             query = query.filter(Novel.status == status_filter)
+        
+        if category_filter:
+            query = query.filter(Novel.category == category_filter)
+
+        if updated_after:
+            query = query.filter(Novel.last_crawled_at.isnot(None)).filter(
+                Novel.last_crawled_at >= updated_after
+            )
+
+        if updated_before:
+            query = query.filter(Novel.last_crawled_at.isnot(None)).filter(
+                Novel.last_crawled_at <= updated_before
+            )
         
         # Apply sorting
         valid_sort_fields = {
@@ -689,6 +825,7 @@ def list_novels():
                 else None,
                 "created_at": item[0].created_at.isoformat() if item[0].created_at else None,
                 "cover_image_url": item[0].cover_image_url,
+                "category": item[0].category,
                 "description": item[0].description,
             }
             for item in pagination.items
@@ -705,6 +842,9 @@ def list_novels():
                     "search": search_query,
                     "tags": tags_filter,
                     "status": status_filter,
+                    "category": category_filter,
+                    "updated_after": updated_after_raw,
+                    "updated_before": updated_before_raw,
                     "sort": sort_field,
                     "order": sort_order,
                 },
@@ -739,6 +879,7 @@ def get_novel_details(novel_id):
                 "description": novel.description,
                 "status": novel.status,
                 "tags": novel.tags,
+                "category": novel.category,
                 "total_chapters": novel.total_chapters,
                 "chapters_in_db": chapter_count,
                 "is_ready": is_ready,
@@ -758,6 +899,44 @@ def get_novel_details(novel_id):
     except Exception as e:
         logger.error(f"Error fetching novel details {novel_id}: {e}", exc_info=True)
         return jsonify(error="Database error fetching novel details"), 500
+
+
+@app.route("/api/novels/<int:novel_id>", methods=["PATCH"])
+def patch_novel(novel_id):
+    logger = current_app.logger
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid JSON body"), 400
+
+    novel = Novel.query.get(novel_id)
+    if not novel:
+        return jsonify(error="Novel not found"), 404
+
+    changed = False
+    if "category" in data:
+        value = data.get("category")
+        if value is None:
+            novel.category = None
+        else:
+            v = str(value).strip()
+            novel.category = v or None
+        changed = True
+
+    if not changed:
+        return jsonify(error="No supported fields to update"), 400
+
+    try:
+        _db.session.commit()
+        return jsonify(
+            {
+                "id": str(novel.id),
+                "category": novel.category,
+            }
+        )
+    except Exception as e:
+        _db.session.rollback()
+        logger.error(f"Error updating novel {novel_id}: {e}", exc_info=True)
+        return jsonify(error="Failed to update novel"), 500
 
 
 @app.route("/api/novels/<int:novel_id>/ready", methods=["GET"])
@@ -906,10 +1085,10 @@ def get_novel_cover(novel_id):
     logger = current_app.logger
     novel = Novel.query.get(novel_id)
     if not novel or not novel.title:
-        abort(404, description="Novel not found or missing title")
+        return _svg_placeholder("封面未生成", 240, 320)
 
     if not DOWNLOADER_AVAILABLE:
-        abort(503, description="Cover functionality unavailable (downloader missing)")
+        return _svg_placeholder("封面不可用", 240, 320)
 
     try:
         if not GlobalContext.is_initialized():
@@ -918,17 +1097,39 @@ def get_novel_cover(novel_id):
         cfg = GlobalContext.get_config()
         status_folder = cfg.status_folder_path(novel.title, str(novel.id))
         safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", novel.title)
-        cover_path = status_folder / f"{safe_book_name}.jpg"
+        cover_file = _find_cover_file(status_folder, safe_book_name)
+        if cover_file:
+            return send_file(
+                str(cover_file),
+                mimetype=mimetypes.guess_type(str(cover_file))[0] or "image/jpeg",
+            )
 
-        if cover_path.is_file():
-            return send_file(str(cover_path), mimetype="image/jpeg")
-        else:
-            abort(404, description="Cover image not found locally")
+        try:
+            network_client = NetworkClient()
+            info = network_client.get_book_info(str(novel_id))
+            if info and isinstance(info, tuple):
+                fetched_title = info[0] or novel.title
+                status_folder2 = cfg.status_folder_path(fetched_title, str(novel.id))
+                safe_book_name2 = re.sub(r'[\\/*?:"<>|]', "_", fetched_title)
+                cover_file = _find_cover_file(status_folder2, safe_book_name2) or _find_cover_file(
+                    status_folder, safe_book_name
+                )
+            else:
+                cover_file = _find_cover_file(status_folder, safe_book_name)
+            if cover_file:
+                return send_file(
+                    str(cover_file),
+                    mimetype=mimetypes.guess_type(str(cover_file))[0] or "image/jpeg",
+                )
+        except Exception:
+            pass
+
+        return _svg_placeholder("封面未生成", 240, 320)
     except HTTPException as e:
         raise e
     except Exception as e:
         logger.error(f"Error serving cover for novel {novel_id}: {e}", exc_info=True)
-        abort(500, description="Error serving cover image")
+        return _svg_placeholder("封面加载失败", 240, 320)
 
 
 @app.route("/api/tasks/list", methods=["GET"])
@@ -1217,14 +1418,8 @@ def wordcloud_img(novel_id):
                 f"Error sending file {path}: {send_err}", exc_info=True
             )
             return jsonify(error="Error sending file"), 500
-    else:
-        novel_exists = Novel.query.get(novel_id) is not None
-        error_msg = (
-            "Wordcloud not found. Analysis incomplete or failed."
-            if novel_exists
-            else f"Novel with ID {novel_id} not found."
-        )
-        return jsonify(error=error_msg), 404
+    novel_exists = Novel.query.get(novel_id) is not None
+    return _svg_placeholder("词云未生成" if novel_exists else "小说不存在", 800, 500)
 
 
 @app.route("/api/novels/<int:novel_id>/download", methods=["GET"])
@@ -1235,18 +1430,61 @@ def download_novel_file(novel_id):
         if not novel or not novel.title:
             abort(404, description="Novel not found or missing title")
 
+        requested_format = (request.args.get("format") or "").strip().lower()
+        novel_format = (
+            requested_format
+            if requested_format in {"epub", "txt"}
+            else current_app.config.get("NOVEL_NOVEL_FORMAT", "txt")
+        )
+
         save_path_base = current_app.config.get("NOVEL_SAVE_PATH")
-        novel_format = current_app.config.get("NOVEL_NOVEL_FORMAT", "epub")
-        if not save_path_base:
-            abort(500, description="Server configuration error: Save path not set.")
 
         safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", novel.title)
         filename = f"{safe_book_name}.{novel_format}"
-        full_path = os.path.abspath(os.path.join(save_path_base, filename))
-        if not full_path.startswith(os.path.abspath(save_path_base)):
-            abort(400, description="Invalid file path.")
+        full_path = None
+        if save_path_base:
+            full_path = os.path.abspath(os.path.join(save_path_base, filename))
+            if not full_path.startswith(os.path.abspath(save_path_base)):
+                abort(400, description="Invalid file path.")
 
-        if os.path.isfile(full_path):
+        if novel_format == "txt":
+            chapters = (
+                Chapter.query.filter_by(novel_id=novel_id)
+                .order_by(Chapter.chapter_index.asc())
+                .all()
+            )
+            if not chapters:
+                if full_path and os.path.isfile(full_path):
+                    return send_file(
+                        full_path,
+                        mimetype="text/plain",
+                        as_attachment=True,
+                        download_name=filename,
+                    )
+                abort(404, description="No chapters found for this novel.")
+
+            parts = [
+                f"书名: {novel.title}",
+                f"作者: {novel.author or ''}",
+                f"标签: {novel.tags or ''}",
+                f"简介: {novel.description or ''}",
+                "",
+            ]
+            for ch in chapters:
+                parts.append(ch.title or "")
+                parts.append("")
+                parts.append(_html_to_text(ch.content or ""))
+                parts.append("")
+
+            data = "\n".join(parts).encode("utf-8-sig")
+            return send_file(
+                io.BytesIO(data),
+                mimetype="text/plain",
+                as_attachment=True,
+                download_name=filename,
+            )
+
+        if full_path and os.path.isfile(full_path):
             mime_type = (
                 "application/epub+zip" if novel_format == "epub" else "text/plain"
             )
@@ -1278,6 +1516,82 @@ def download_novel_file(novel_id):
     except Exception as e:
         logger.error(f"Error during novel download {novel_id}: {e}", exc_info=True)
         abort(500, description="Error serving novel file.")
+
+
+@app.route("/api/novels/<int:novel_id>", methods=["DELETE"])
+def delete_novel(novel_id):
+    logger = current_app.logger
+    logger.info(f"Internal API requesting deletion for Novel ID: {novel_id}")
+    try:
+        novel = Novel.query.get(novel_id)
+        if not novel:
+            return jsonify(error="Novel not found"), 404
+
+        safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", novel.title or f"Novel_{novel_id}")
+        safe_book_id = re.sub(r"[^a-zA-Z0-9_]", "_", str(novel_id))
+
+        tasks = DownloadTask.query.filter_by(novel_id=novel_id).all()
+        for task in tasks:
+            if task.celery_task_id and task.status in [
+                TaskStatus.PENDING,
+                TaskStatus.DOWNLOADING,
+                TaskStatus.PROCESSING,
+            ]:
+                try:
+                    celery_app.control.revoke(
+                        task.celery_task_id, terminate=True, signal="SIGTERM"
+                    )
+                except Exception as revoke_err:
+                    logger.warning(
+                        f"Could not revoke Celery task {task.celery_task_id}: {revoke_err}"
+                    )
+
+        for task in tasks:
+            _db.session.delete(task)
+
+        try:
+            wordcloud_dir = current_app.config.get("WORDCLOUD_SAVE_PATH")
+            if wordcloud_dir:
+                wordcloud_path = os.path.join(wordcloud_dir, f"wordcloud_{novel_id}.png")
+                if os.path.isfile(wordcloud_path):
+                    os.remove(wordcloud_path)
+        except Exception as wc_err:
+            logger.warning(f"Failed to clean wordcloud for Novel {novel_id}: {wc_err}")
+
+        try:
+            status_folder_base = current_app.config.get("NOVEL_STATUS_PATH")
+            if status_folder_base:
+                status_folder = os.path.join(
+                    status_folder_base, f"{safe_book_id}_{safe_book_name}"
+                )
+                if os.path.exists(status_folder):
+                    shutil.rmtree(status_folder)
+        except Exception as st_err:
+            logger.warning(f"Failed to clean status folder for Novel {novel_id}: {st_err}")
+
+        try:
+            save_path_base = current_app.config.get("NOVEL_SAVE_PATH")
+            if save_path_base:
+                candidates = [
+                    f"{safe_book_name}.txt",
+                    f"{safe_book_name}.epub",
+                    f"Novel_{novel_id}.txt",
+                    f"Novel_{novel_id}.epub",
+                ]
+                for name in candidates:
+                    p = os.path.join(save_path_base, name)
+                    if os.path.isfile(p):
+                        os.remove(p)
+        except Exception as dl_err:
+            logger.warning(f"Failed to clean download files for Novel {novel_id}: {dl_err}")
+
+        _db.session.delete(novel)
+        _db.session.commit()
+        return jsonify(message="Novel deleted successfully.")
+    except Exception as e:
+        _db.session.rollback()
+        logger.error(f"Error deleting novel {novel_id}: {e}", exc_info=True)
+        return jsonify(error="Failed to delete novel"), 500
 
 
 # --- Error Handlers ---

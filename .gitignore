@@ -3,3 +3,9 @@ __pycache__
 node_modules
 data
 config.yml
+.env
+.env.*
+!.env.example
+.DS_Store
+backend/logs/
+*.zip

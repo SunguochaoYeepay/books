@@ -190,6 +190,10 @@ const addNovel = async (novelId: string, isPreview: boolean) => {
     const response = await novelStore.addNovel(novelId, maxChapters)
 
     if (response) {
+      if (response.reused) {
+        ElMessage.info('该小说已有下载任务在进行中，可在「任务管理」查看进度')
+        return
+      }
       const successMsg = isPreview
         ? '小说添加成功，开始下载前10章（预览模式）'
         : '小说添加成功，开始下载全本'

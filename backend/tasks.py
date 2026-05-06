@@ -203,8 +203,18 @@ def process_novel_task(
         )
         book_info_tuple = network_client.get_book_info(str(novel_id))
         if book_info_tuple is None:
-            raise ValueError(f"Failed to fetch book info for ID {novel_id}.")
-        book_name, author, description, tags, chapter_count_src = book_info_tuple
+            logger.warning(
+                f"Task {celery_task_id}: Failed to fetch book info for ID {novel_id}, continuing with placeholder metadata."
+            )
+            book_name, author, description, tags, chapter_count_src = (
+                f"Novel_{novel_id}",
+                None,
+                None,
+                [],
+                None,
+            )
+        else:
+            book_name, author, description, tags, chapter_count_src = book_info_tuple
 
         # --- REVOCATION CHECK START ---
         if self.request.delivery_info.get("is_revoked"):
@@ -232,11 +242,15 @@ def process_novel_task(
             cfg = GlobalContext.get_config()
             status_folder = cfg.status_folder_path(book_name, str(novel_id))
             safe_book_name = re.sub(r'[\\/*?:"<>|]', "_", book_name)
-            cover_path = status_folder / f"{safe_book_name}.jpg"
             cover_url_api = (
                 f"/api/novels/{novel_id}/cover"  # Relative URL for API access
             )
-            if cover_path.exists():
+            cover_found = False
+            for ext in ("jpg", "jpeg", "png", "webp"):
+                if (status_folder / f"{safe_book_name}.{ext}").exists():
+                    cover_found = True
+                    break
+            if cover_found:
                 cover_url = cover_url_api
         except Exception as cover_path_err:
             logger.warning(
@@ -355,12 +369,13 @@ def process_novel_task(
         # Define progress callback
         chapters_to_download_count = total_chapters_src
 
-        def report_download_progress(completed: int, total: int):
+        def report_download_progress(success: int, failed: int, total: int):
             if total > 0:
                 # Calculate download progress (scaling from 15% to 85%)
+                completed = success + failed
                 download_progress_percentage = 15 + int((completed / total) * (85 - 15))
                 progress = max(15, min(85, download_progress_percentage))
-                message = f"Downloading {completed}/{total} chapters..."
+                message = f"Downloading {completed}/{total} chapters... (ok {success}, fail {failed})"
                 _update_db_task_status(
                     db_task_id,
                     user_id,

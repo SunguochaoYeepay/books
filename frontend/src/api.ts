@@ -29,12 +29,12 @@ export interface PaginatedResponse<T> {
 
 export interface RegisterCredentials {
   username: string
-  password?: string // Password might not be needed in response/profile
+  password: string
 }
 
 export interface LoginCredentials {
   username: string
-  password?: string
+  password: string
 }
 
 export interface LoginResponse {
@@ -90,6 +90,7 @@ export interface NovelSummary {
   author: string | null
   status: string | null
   tags: string | null
+  category: string | null
   total_chapters: number | null // Chapters from source
   last_crawled_at: string | null // ISO format string
   created_at: string | null // ISO format string
@@ -103,11 +104,21 @@ export interface NovelDetails {
   description: string | null
   status: string | null
   tags: string | null
+  category: string | null
   total_chapters_source: number | null // Chapters reported by source
   chapters_in_db: number // Chapters actually in DB
   last_crawled_at: string | null // ISO format string
   created_at: string | null // ISO format string
   cover_image_url: string | null
+}
+
+export interface NovelListFilters {
+  title?: string
+  status?: string
+  tags?: string[]
+  category?: string
+  updated_after?: string
+  updated_before?: string
 }
 
 export interface ChapterSummary {
@@ -211,12 +222,53 @@ apiClient.interceptors.request.use(
 // --- Response Data Helper (HTTP API) ---
 const responseBody = <T>(response: AxiosResponse<T>): T => response.data
 
+const toErrorResponse = (error: unknown): ErrorResponse => {
+  const err = error as any
+  const data = err?.response?.data
+  if (data && typeof data === 'object' && 'error' in data) {
+    return data as ErrorResponse
+  }
+  return { error: err?.message || 'Request failed' }
+}
+
 // --- Generic API Request Functions (HTTP API) ---
 const requests = {
   get: <T>(url: string, params?: URLSearchParams) =>
-    apiClient.get<T>(url, { params }).then(responseBody),
-  post: <T>(url: string, body: unknown) => apiClient.post<T>(url, body).then(responseBody),
-  delete: <T>(url: string) => apiClient.delete<T>(url).then(responseBody),
+    apiClient
+      .get<T>(url, { params })
+      .then(responseBody)
+      .catch((error) => {
+        const data = (error as any)?.response?.data
+        if (data !== undefined) return data as T
+        return toErrorResponse(error) as T
+      }),
+  post: <T>(url: string, body: unknown) =>
+    apiClient
+      .post<T>(url, body)
+      .then(responseBody)
+      .catch((error) => {
+        const data = (error as any)?.response?.data
+        if (data !== undefined) return data as T
+        return toErrorResponse(error) as T
+      }),
+  delete: <T>(url: string) =>
+    apiClient
+      .delete<T>(url)
+      .then(responseBody)
+      .catch((error) => {
+        const data = (error as any)?.response?.data
+        if (data !== undefined) return data as T
+        return toErrorResponse(error) as T
+      }),
+  patch: <T>(url: string, body: unknown) =>
+    apiClient
+      .patch<T>(url, body)
+      .then(responseBody)
+      .catch((error) => {
+        const data = (error as any)?.response?.data
+        if (data !== undefined) return data as T
+        return toErrorResponse(error) as T
+      }),
 }
 
 // --- HTTP API Function Collections ---
@@ -241,11 +293,24 @@ const Novels = {
   list: (
     page: number = 1,
     perPage: number = 10,
+    filters?: NovelListFilters,
   ): Promise<PaginatedResponse<NovelSummary> | ErrorResponse> => {
     const params = new URLSearchParams({
       page: page.toString(),
       per_page: perPage.toString(),
     })
+    const title = (filters?.title || '').trim()
+    if (title) params.set('search', title)
+    const status = (filters?.status || '').trim()
+    if (status) params.set('status', status)
+    const category = (filters?.category || '').trim()
+    if (category) params.set('category', category)
+    const tags = (filters?.tags || []).map((t) => String(t || '').trim()).filter(Boolean)
+    if (tags.length) params.set('tags', tags.join(','))
+    const updatedAfter = (filters?.updated_after || '').trim()
+    if (updatedAfter) params.set('updated_after', updatedAfter)
+    const updatedBefore = (filters?.updated_before || '').trim()
+    if (updatedBefore) params.set('updated_before', updatedBefore)
     type RawNovelListResponse =
       | {
           novels: NovelSummary[]
@@ -270,6 +335,12 @@ const Novels = {
       }
     })
   },
+
+  update: (
+    novelId: string,
+    data: { category?: string | null },
+  ): Promise<{ id: string; category: string | null } | ErrorResponse> =>
+    requests.patch<{ id: string; category: string | null } | ErrorResponse>(`/novels/${novelId}`, data),
 
   details: (novelId: string): Promise<NovelDetails | ErrorResponse> =>
     requests.get<NovelDetails | ErrorResponse>(`/novels/${novelId}`),
@@ -359,11 +430,22 @@ const Novels = {
 
   getDownloadUrl: (novelId: string): string => `/api/novels/${novelId}/download`,
 
-  fetchNovelBlob: (novelId: string): Promise<Blob | ErrorResponse> => {
+  fetchNovelFile: (
+    novelId: string,
+    format?: 'epub' | 'txt',
+  ): Promise<{ blob: Blob; filename: string } | ErrorResponse> => {
     const path = `/novels/${novelId}/download`
     return apiClient
-      .get<Blob>(path, { responseType: 'blob' })
-      .then((res) => res.data)
+      .get<Blob>(path, { responseType: 'blob', params: format ? { format } : undefined })
+      .then((res) => {
+        const disposition = String(res.headers?.['content-disposition'] || '')
+        const encodedMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+        const quotedMatch = disposition.match(/filename="([^"]+)"/i)
+        const plainMatch = disposition.match(/filename=([^;]+)/i)
+        const rawName = encodedMatch?.[1] || quotedMatch?.[1] || plainMatch?.[1] || ''
+        const filename = rawName ? decodeURIComponent(rawName.trim()) : `novel.${format || 'epub'}`
+        return { blob: res.data, filename }
+      })
       .catch((error) => {
         if (
           error.response &&
@@ -381,6 +463,9 @@ const Novels = {
         return { error: error.message || 'Failed to download novel file' } as ErrorResponse
       })
   },
+
+  deleteNovel: (novelId: string): Promise<MessageResponse | ErrorResponse> =>
+    requests.delete<MessageResponse | ErrorResponse>(`/novels/${novelId}`),
 }
 
 const Tasks = {

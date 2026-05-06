@@ -88,7 +88,7 @@
                       class="task-progress-info"
                     >
                       <el-progress
-                        :percentage="Math.round(row.progress * 100)"
+                        :percentage="normalizeProgress(row.progress)"
                         :format="percentFormat"
                         :status="getProgressStatus(row.status)"
                       />
@@ -102,13 +102,13 @@
                     </div>
                     <div v-else-if="row.status === 'FAILED'" class="task-failed">
                       <el-progress
-                        :percentage="Math.round(row.progress * 100)"
+                        :percentage="normalizeProgress(row.progress)"
                         status="exception"
                       />
                       <div class="task-status-message">{{ row.message || '下载失败' }}</div>
                     </div>
                     <div v-else-if="row.status === 'TERMINATED'" class="task-terminated">
-                      <el-progress :percentage="Math.round(row.progress * 100)" status="warning" />
+                      <el-progress :percentage="normalizeProgress(row.progress)" status="warning" />
                       <div class="task-status-message">已终止</div>
                     </div>
                     <div v-else class="task-pending">
@@ -189,6 +189,13 @@ const checkSocketConnection = () => {
 // 添加实时百分比格式化函数
 const percentFormat = (percentage: number) => {
   return `${percentage}%`
+}
+
+const normalizeProgress = (value: unknown): number => {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return 0
+  const pct = n <= 1 ? n * 100 : n
+  return Math.max(0, Math.min(100, Math.round(pct)))
 }
 
 // 刷新任务列表
@@ -325,7 +332,7 @@ const getProgressStatus = (status: string): '' | 'success' | 'exception' | 'warn
   }
 }
 
-const getDefaultProgressMessage = (task) => {
+const getDefaultProgressMessage = (task: any) => {
   if (task.status === 'DOWNLOADING') {
     // 提取下载信息
     const downloadMatch = task.message?.match(/Downloading (\d+)\/(\d+) chapters/)

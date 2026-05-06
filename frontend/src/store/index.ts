@@ -4,6 +4,7 @@ import api from '../api'
 import type {
   UserProfile,
   NovelSummary,
+  NovelSearchResult,
   NovelDetails,
   ChapterDetails,
   CeleryTaskStatusResponse,
@@ -122,7 +123,7 @@ export const useNovelStore = defineStore('novel', {
       pages: 1,
       perPage: 10,
     },
-    searchResults: [] as NovelSummary[],
+    searchResults: [] as NovelSearchResult[],
     isLoading: false,
     error: null as string | null,
     taskId: null as string | null,
@@ -130,12 +131,23 @@ export const useNovelStore = defineStore('novel', {
   }),
 
   actions: {
-    async fetchNovels(page: number = 1, perPage: number = 10): Promise<void> {
+    async fetchNovels(
+      page: number = 1,
+      perPage: number = 10,
+      filters?: {
+        title?: string
+        status?: string
+        tags?: string[]
+        category?: string
+        updated_after?: string
+        updated_before?: string
+      },
+    ): Promise<void> {
       this.isLoading = true
       this.error = null
 
       try {
-        const response = await api.Novels.list(page, perPage)
+        const response = await api.Novels.list(page, perPage, filters)
 
         if ('error' in response) {
           this.error = response.error
@@ -220,7 +232,10 @@ export const useNovelStore = defineStore('novel', {
       }
     },
 
-    async addNovel(novelId: string, maxChapters?: number): Promise<{ task_id: string } | null> {
+    async addNovel(
+      novelId: string,
+      maxChapters?: number,
+    ): Promise<{ task_id: string; reused?: boolean } | null> {
       this.isLoading = true
       this.error = null
 
@@ -233,6 +248,14 @@ export const useNovelStore = defineStore('novel', {
         const response = await api.Novels.add(requestData)
 
         if ('error' in response) {
+          if ('task' in response && response.task && typeof response.task === 'object') {
+            const task = response.task as any
+            const celeryTaskId = task.celery_task_id
+            if (typeof celeryTaskId === 'string' && celeryTaskId) {
+              this.taskId = celeryTaskId
+              return { task_id: celeryTaskId, reused: true }
+            }
+          }
           this.error = response.error
           return null
         }

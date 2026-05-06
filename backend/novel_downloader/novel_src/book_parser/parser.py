@@ -85,7 +85,11 @@ class ContentParser(object):
 
     @classmethod
     def parse_book_info(
-        cls, html: str, book_id: str
+        cls,
+        html: str,
+        book_id: str,
+        headers: Dict[str, str] | None = None,
+        page_url: str | None = None,
     ) -> Tuple[str, str, str, list, int]:
         from pathlib import Path
         import re
@@ -132,16 +136,38 @@ class ContentParser(object):
                     image_url = data["images"][0]
             except:
                 pass
+        safe_title = re.sub(r'[\\/*?:"<>|]', "_", title)
         img_path = (
             Path(
                 GlobalContext.get_config().status_folder_path(
                     book_id=book_id, book_name=title
                 )
             )
-            / f"{title}.jpg"
+            / f"{safe_title}.jpg"
         )
         if image_url:
-            resp = requests.get(image_url)
-            if resp.ok:
-                img_path.write_bytes(resp.content)
+            try:
+                req_headers = dict(headers or {})
+                if page_url and "Referer" not in req_headers:
+                    req_headers["Referer"] = page_url
+                if "Accept" not in req_headers:
+                    req_headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+                resp = requests.get(
+                    image_url,
+                    headers=req_headers,
+                    timeout=GlobalContext.get_config().request_timeout,
+                )
+                if resp.ok:
+                    content_type = (resp.headers.get("Content-Type") or "").lower()
+                    ext = "jpg"
+                    if "image/webp" in content_type:
+                        ext = "webp"
+                    elif "image/png" in content_type:
+                        ext = "png"
+                    elif "image/jpeg" in content_type or "image/jpg" in content_type:
+                        ext = "jpg"
+                    img_path = img_path.with_suffix(f".{ext}")
+                    img_path.write_bytes(resp.content)
+            except Exception:
+                pass
         return title, author, description, tags, chapter_count

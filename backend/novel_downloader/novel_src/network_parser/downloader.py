@@ -99,7 +99,7 @@ class ChapterDownloader:
         book_name: str,
         chapters: List[Dict],
         progress_callback: Optional[
-            Callable[[int, int], None]
+            Callable[[int, int, int], None]
         ] = None,  # Accept callback
     ) -> Dict[str, int]:
         # 只有在使用官方API且不使用代理API的情况下才检查IID
@@ -248,15 +248,15 @@ class ChapterDownloader:
                                 )
                                 results["failed"] += 1
 
-                        # --- Call progress callback ---
-                        if batch_success_count > 0 and progress_callback:
+                        if progress_callback:
                             try:
-                                progress_callback(results["success"], tasks_count)
+                                progress_callback(
+                                    results["success"], results["failed"], tasks_count
+                                )
                             except Exception as cb_err:
                                 self.logger.error(
                                     f"Progress callback failed: {cb_err}", exc_info=True
                                 )
-                        # --- End callback ---
 
                     except KeyboardInterrupt:
                         self._stop_event.set()  # Set stop event on first Ctrl+C
@@ -373,8 +373,11 @@ class ChapterDownloader:
                         content_raw = data['data'].get('content') or ''
                         title_from_api = data['data'].get('title') or chapter_title
                         if GlobalContext.get_config().novel_format == "epub":
-                            parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
-                            content = "\n".join(parts) or "<p>内容为空</p>"
+                            if any(tag in content_raw.lower() for tag in ("<p", "</p>", "<br", "<div", "<span", "<article")):
+                                content = content_raw
+                            else:
+                                parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
+                                content = "\n".join(parts) or "<p>内容为空</p>"
                         else:
                             content = content_raw
                         final_title = title_from_api or chapter_title
@@ -446,9 +449,11 @@ class ChapterDownloader:
                     title_from_api = d.get("title") or chapter_title
                     # 根据保存格式做最小处理
                     if GlobalContext.get_config().novel_format == "epub":
-                        # 将纯文本按行包裹为<p>
-                        parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
-                        content = "\n".join(parts) or "<p>内容为空</p>"
+                        if any(tag in content_raw.lower() for tag in ("<p", "</p>", "<br", "<div", "<span", "<article")):
+                            content = content_raw
+                        else:
+                            parts = [f"<p>{line}</p>" for line in (content_raw or "").splitlines() if line.strip()]
+                            content = "\n".join(parts) or "<p>内容为空</p>"
                     else:
                         content = content_raw
                     final_title = title_from_api or chapter_title

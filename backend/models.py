@@ -37,6 +37,7 @@ class Novel(db.Model):
     title = db.Column(db.String(255), nullable=False)
     author = db.Column(db.String(128))
     description = db.Column(db.Text)
+    category = db.Column(db.String(128))
     tags = db.Column(db.String(255))
     status = db.Column(db.String(32))
     total_chapters = db.Column(db.Integer)

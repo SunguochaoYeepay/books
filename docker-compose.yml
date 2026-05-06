@@ -8,7 +8,7 @@ services:
     volumes:
       - ./backend:/app
     ports:
-      - "5000:5000"
+      - "5001:5000"
     environment:
       # Flask Settings
       - PYTHONPATH=/app
@@ -58,7 +58,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
-    command: gunicorn --bind 0.0.0.0:5000 --worker-class=eventlet --log-level=${FLASK_LOG_LEVEL:-INFO} "app:app"
+    command: python app.py
     restart: always
 
   # Celery Worker Service

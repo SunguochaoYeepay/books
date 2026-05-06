@@ -126,6 +126,11 @@ const handleAddNovel = async () => {
       const response = await novelStore.addNovel(form.novelId)
 
       if (response) {
+        if (response.reused) {
+          ElMessage.info('该小说已有下载任务在进行中，可在「任务管理」查看进度')
+          addSuccess.value = true
+          return
+        }
         ElMessage.success('小说添加成功，开始下载')
         addSuccess.value = true
       }
