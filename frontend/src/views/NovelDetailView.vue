@@ -439,7 +439,7 @@ onMounted(() => {
   flex-wrap: wrap; /* 允许按钮在小屏幕上换行 */
 }
 .novel-description {
-  background-color: #f5f7fa;
+  background-color: #000000;
   padding: 20px;
   border-radius: 8px;
   margin-bottom: 30px;
